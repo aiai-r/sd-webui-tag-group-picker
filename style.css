@@ -68,3 +68,7 @@
 #tgp_backdrop.tgp-open {
     display: block;
 }
+
+.tgp-modal .tgp-tags label span {
+    white-space: pre-line;
+}

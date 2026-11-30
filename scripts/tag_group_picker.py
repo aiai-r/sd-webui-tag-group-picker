@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import re
@@ -12,6 +13,8 @@ EXT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(EXT_DIR, "data")
 GROUPS_FILE = os.path.join(DATA_DIR, "groups.json")
 NG_FILE = os.path.join(DATA_DIR, "ng.txt")
+ALIAS_FILE = os.path.join(DATA_DIR, "aliases.json")
+DEFAULT_CSV = r"C:\StabilityMatrix-win-x64\Data\Packages\ComfyUI\custom_nodes\comfyui-autocomplete-plus\data\danbooru_tags.csv"
 
 BASE_URL = "https://danbooru.donmai.us"
 HEADERS = {"User-Agent": "sd-webui-tag-group-picker/1.0"}
@@ -35,6 +38,33 @@ def load_ng():
         return set()
     with open(NG_FILE, "r", encoding="utf-8") as f:
         return {line.strip() for line in f if line.strip()}
+
+
+def load_aliases():
+    if not os.path.exists(ALIAS_FILE):
+        return {}
+    with open(ALIAS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def import_aliases(csv_path):
+    if not os.path.exists(csv_path):
+        return f"CSV not found: {csv_path}"
+    wanted = {t for ts in load_groups().values() for t in ts}
+    aliases = load_aliases()
+    added = 0
+    with open(csv_path, "r", encoding="utf-8") as f:
+        for row in csv.reader(f):
+            if len(row) < 4 or not row[3].strip():
+                continue
+            tag = row[0].replace("_", " ").replace("(", r"\(").replace(")", r"\)")
+            if tag in wanted and tag not in aliases:
+                aliases[tag] = [a.strip() for a in row[3].split(",") if a.strip()]
+                added += 1
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(ALIAS_FILE, "w", encoding="utf-8") as f:
+        json.dump(aliases, f, ensure_ascii=False, indent=1)
+    return f"Added aliases for {added} tags (total {len(aliases)})"
 
 
 def save_ng(ng):
@@ -161,8 +191,15 @@ def capture_prompt(component, **kwargs):
 script_callbacks.on_after_component(capture_prompt)
 
 
-def hit(tag, q):
-    return q in tag.replace("\\", "")
+def hit(tag, q, aliases):
+    if q in tag.replace("\\", ""):
+        return True
+    return any(q in a.lower() for a in aliases.get(tag, []))
+
+
+def labeled(tags):
+    aliases = load_aliases()
+    return [(f"{t}\n({aliases[t][0]})" if aliases.get(t) else t, t) for t in tags]
 
 
 def norm(q):
@@ -172,14 +209,15 @@ def norm(q):
 def tag_choices(group, show_ng, q=""):
     q = norm(q)
     groups = load_groups()
+    al = load_aliases()
     if q and not group:
         tags = []
         for ts in groups.values():
             for t in ts:
-                if hit(t, q) and t not in tags:
+                if hit(t, q, al) and t not in tags:
                     tags.append(t)
     else:
-        tags = [t for t in groups.get(group, []) if not q or hit(t, q)]
+        tags = [t for t in groups.get(group, []) if not q or hit(t, q, al)]
     ng = load_ng()
     if show_ng:
         return [t for t in tags if t in ng]
@@ -188,20 +226,22 @@ def tag_choices(group, show_ng, q=""):
 
 def categories(q=""):
     q = norm(q)
+    al = load_aliases()
     cats = []
     for key, ts in load_groups().items():
         cat = key.split(" / ", 1)[0]
-        if cat not in cats and (not q or any(hit(t, q) for t in ts)):
+        if cat not in cats and (not q or any(hit(t, q, al) for t in ts)):
             cats.append(cat)
     return cats
 
 
 def group_choices(cat, q=""):
     q = norm(q)
+    al = load_aliases()
     result = []
     for key, ts in load_groups().items():
         parts = key.split(" / ", 1)
-        if parts[0] == cat and (not q or any(hit(t, q) for t in ts)):
+        if parts[0] == cat and (not q or any(hit(t, q, al) for t in ts)):
             result.append((parts[1] if len(parts) > 1 else parts[0], key))
     return result
 
@@ -222,6 +262,9 @@ class TagGroupPicker(scripts.Script):
                 fetch_btn = gr.Button("Danbooruから取得")
                 keep_ng = gr.Checkbox(label="NGを維持", value=True)
                 status = gr.Textbox(show_label=False, interactive=False)
+            with gr.Row():
+                csv_path = gr.Textbox(label="別名CSV", value=DEFAULT_CSV)
+                alias_btn = gr.Button("CSVから別名を取り込み")
             search = gr.Textbox(show_label=False, placeholder="タグを検索")
             with gr.Row(equal_height=False):
                 cat = gr.Radio(label="Category", choices=categories(), elem_classes=["tgp-list"])
@@ -235,12 +278,12 @@ class TagGroupPicker(scripts.Script):
                 ng_btn = gr.Button("選択をNG / NG解除")
 
         def refresh(g, s, q):
-            return gr.update(choices=tag_choices(g, s, q), value=[])
+            return gr.update(choices=labeled(tag_choices(g, s, q)), value=[])
 
         def do_search(q, s):
             return (gr.update(choices=categories(q), value=None),
                     gr.update(choices=[], value=None),
-                    gr.update(choices=tag_choices(None, s, q), value=[]))
+                    gr.update(choices=labeled(tag_choices(None, s, q)), value=[]))
 
         search.change(do_search, [search, show_ng], [cat, group, tags])
         cat.change(lambda c, q: gr.update(choices=group_choices(c, q), value=None), [cat, search], [group])
@@ -252,6 +295,7 @@ class TagGroupPicker(scripts.Script):
             return msg, gr.update(choices=categories(), value=None), ""
 
         fetch_btn.click(do_fetch, [keep_ng], [status, cat, search])
+        alias_btn.click(import_aliases, [csv_path], [status])
 
         def toggle_ng(selected, g, s, q):
             ng = load_ng()
@@ -260,7 +304,7 @@ class TagGroupPicker(scripts.Script):
             else:
                 ng |= set(selected)
             save_ng(ng)
-            return gr.update(choices=tag_choices(g, s, q), value=[])
+            return gr.update(choices=labeled(tag_choices(g, s, q)), value=[])
 
         ng_btn.click(toggle_ng, [tags, group, show_ng, search], [tags])
 
