@@ -14,6 +14,7 @@ DATA_DIR = os.path.join(EXT_DIR, "data")
 GROUPS_FILE = os.path.join(DATA_DIR, "groups.json")
 NG_FILE = os.path.join(DATA_DIR, "ng.txt")
 ALIAS_FILE = os.path.join(DATA_DIR, "aliases.json")
+NAMES_FILE = os.path.join(DATA_DIR, "names_ja.json")
 DEFAULT_CSV = r"C:\StabilityMatrix-win-x64\Data\Packages\ComfyUI\custom_nodes\comfyui-autocomplete-plus\data\danbooru_tags.csv"
 
 BASE_URL = "https://danbooru.donmai.us"
@@ -45,6 +46,15 @@ def load_aliases():
         return {}
     with open(ALIAS_FILE, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def name_label(text, a):
+    if a and os.path.exists(NAMES_FILE):
+        with open(NAMES_FILE, "r", encoding="utf-8") as f:
+            ja = json.load(f).get(text)
+        if ja:
+            return f"{text}\n({ja})"
+    return text
 
 
 def import_aliases(csv_path):
@@ -232,7 +242,7 @@ def categories(q="", a=True):
         cat = key.split(" / ", 1)[0]
         if cat not in cats and (not q or any(hit(t, q, al) for t in ts)):
             cats.append(cat)
-    return cats
+    return [(name_label(c, a), c) for c in cats]
 
 
 def group_choices(cat, q="", a=True):
@@ -242,7 +252,7 @@ def group_choices(cat, q="", a=True):
     for key, ts in load_groups().items():
         parts = key.split(" / ", 1)
         if parts[0] == cat and (not q or any(hit(t, q, al) for t in ts)):
-            result.append((parts[1] if len(parts) > 1 else parts[0], key))
+            result.append((name_label(parts[1] if len(parts) > 1 else parts[0], a), key))
     return result
 
 
@@ -291,12 +301,14 @@ class TagGroupPicker(scripts.Script):
         cat.change(lambda c, q, a: gr.update(choices=group_choices(c, q, a), value=None), [cat, search, use_alias], [group])
         group.change(refresh, [group, show_ng, search, use_alias], [tags])
         show_ng.change(refresh, [group, show_ng, search, use_alias], [tags])
-        def toggle_alias(q, g, s, a):
+        def toggle_alias(q, c, g, s, a):
             if norm(q):
                 return do_search(q, s, a)
-            return gr.update(), gr.update(), refresh(g, s, q, a)
+            return (gr.update(choices=categories(q, a)),
+                    gr.update(choices=group_choices(c, q, a)),
+                    refresh(g, s, q, a))
 
-        use_alias.change(toggle_alias, [search, group, show_ng, use_alias], [cat, group, tags])
+        use_alias.change(toggle_alias, [search, cat, group, show_ng, use_alias], [cat, group, tags])
 
         def do_fetch(k, progress=gr.Progress()):
             msg = fetch_all(k, progress)

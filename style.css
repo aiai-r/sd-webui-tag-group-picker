@@ -72,3 +72,7 @@
 .tgp-modal .tgp-tags label span {
     white-space: pre-line;
 }
+
+.tgp-modal .tgp-list label span {
+    white-space: pre-line;
+}
