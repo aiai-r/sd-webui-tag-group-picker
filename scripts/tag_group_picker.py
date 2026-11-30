@@ -197,8 +197,8 @@ def hit(tag, q, aliases):
     return any(q in a.lower() for a in aliases.get(tag, []))
 
 
-def labeled(tags):
-    aliases = load_aliases()
+def labeled(tags, a=True):
+    aliases = load_aliases() if a else {}
     return [(f"{t}\n({aliases[t][0]})" if aliases.get(t) else t, t) for t in tags]
 
 
@@ -206,10 +206,10 @@ def norm(q):
     return (q or "").strip().lower().replace("_", " ")
 
 
-def tag_choices(group, show_ng, q=""):
+def tag_choices(group, show_ng, q="", a=True):
     q = norm(q)
     groups = load_groups()
-    al = load_aliases()
+    al = load_aliases() if a else {}
     if q and not group:
         tags = []
         for ts in groups.values():
@@ -224,9 +224,9 @@ def tag_choices(group, show_ng, q=""):
     return [t for t in tags if t not in ng]
 
 
-def categories(q=""):
+def categories(q="", a=True):
     q = norm(q)
-    al = load_aliases()
+    al = load_aliases() if a else {}
     cats = []
     for key, ts in load_groups().items():
         cat = key.split(" / ", 1)[0]
@@ -235,9 +235,9 @@ def categories(q=""):
     return cats
 
 
-def group_choices(cat, q=""):
+def group_choices(cat, q="", a=True):
     q = norm(q)
-    al = load_aliases()
+    al = load_aliases() if a else {}
     result = []
     for key, ts in load_groups().items():
         parts = key.split(" / ", 1)
@@ -270,25 +270,33 @@ class TagGroupPicker(scripts.Script):
                 cat = gr.Radio(label="Category", choices=categories(), elem_classes=["tgp-list"])
                 group = gr.Radio(label="Group", choices=[], elem_classes=["tgp-list"])
                 with gr.Column(elem_classes=["tgp-tags"]):
-                    show_ng = gr.Checkbox(label="NGだけ表示", value=False)
+                    with gr.Row():
+                        show_ng = gr.Checkbox(label="NGだけ表示", value=False)
+                        use_alias = gr.Checkbox(label="別名", value=True)
                     tags = gr.CheckboxGroup(label="Tags", choices=[])
             with gr.Row():
                 mode = gr.Radio(label="入れ方", choices=["カンマ区切り", "{a|b|c}"], value="カンマ区切り")
                 insert_btn = gr.Button("Promptに入れる", variant="primary")
                 ng_btn = gr.Button("選択をNG / NG解除")
 
-        def refresh(g, s, q):
-            return gr.update(choices=labeled(tag_choices(g, s, q)), value=[])
+        def refresh(g, s, q, a):
+            return gr.update(choices=labeled(tag_choices(g, s, q, a), a), value=[])
 
-        def do_search(q, s):
-            return (gr.update(choices=categories(q), value=None),
+        def do_search(q, s, a):
+            return (gr.update(choices=categories(q, a), value=None),
                     gr.update(choices=[], value=None),
-                    gr.update(choices=labeled(tag_choices(None, s, q)), value=[]))
+                    gr.update(choices=labeled(tag_choices(None, s, q, a), a), value=[]))
 
-        search.change(do_search, [search, show_ng], [cat, group, tags])
-        cat.change(lambda c, q: gr.update(choices=group_choices(c, q), value=None), [cat, search], [group])
-        group.change(refresh, [group, show_ng, search], [tags])
-        show_ng.change(refresh, [group, show_ng, search], [tags])
+        search.change(do_search, [search, show_ng, use_alias], [cat, group, tags])
+        cat.change(lambda c, q, a: gr.update(choices=group_choices(c, q, a), value=None), [cat, search, use_alias], [group])
+        group.change(refresh, [group, show_ng, search, use_alias], [tags])
+        show_ng.change(refresh, [group, show_ng, search, use_alias], [tags])
+        def toggle_alias(q, g, s, a):
+            if norm(q):
+                return do_search(q, s, a)
+            return gr.update(), gr.update(), refresh(g, s, q, a)
+
+        use_alias.change(toggle_alias, [search, group, show_ng, use_alias], [cat, group, tags])
 
         def do_fetch(k, progress=gr.Progress()):
             msg = fetch_all(k, progress)
@@ -297,16 +305,16 @@ class TagGroupPicker(scripts.Script):
         fetch_btn.click(do_fetch, [keep_ng], [status, cat, search])
         alias_btn.click(import_aliases, [csv_path], [status])
 
-        def toggle_ng(selected, g, s, q):
+        def toggle_ng(selected, g, s, q, a):
             ng = load_ng()
             if s:
                 ng -= set(selected)
             else:
                 ng |= set(selected)
             save_ng(ng)
-            return gr.update(choices=labeled(tag_choices(g, s, q)), value=[])
+            return gr.update(choices=labeled(tag_choices(g, s, q, a), a), value=[])
 
-        ng_btn.click(toggle_ng, [tags, group, show_ng, search], [tags])
+        ng_btn.click(toggle_ng, [tags, group, show_ng, search, use_alias], [tags])
 
         if prompt is not None:
             def insert(selected, m, text):
