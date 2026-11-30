@@ -86,7 +86,8 @@ def split_sections(lines):
     for i, line in enumerate(lines):
         m = HEADING_RE.match(line.strip())
         if m and 4 <= int(m.group(1)) <= 6:
-            heads.append((i, int(m.group(1)), m.group(2).strip()))
+            title = LINK_RE.sub(lambda x: x.group(1).split("|")[-1], m.group(2)).strip()
+            heads.append((i, int(m.group(1)), title))
     sections = []
     for idx, (start, level, title) in enumerate(heads):
         end = len(lines)
@@ -160,12 +161,49 @@ def capture_prompt(component, **kwargs):
 script_callbacks.on_after_component(capture_prompt)
 
 
-def tag_choices(group, show_ng):
-    tags = load_groups().get(group, [])
+def hit(tag, q):
+    return q in tag.replace("\\", "")
+
+
+def norm(q):
+    return (q or "").strip().lower().replace("_", " ")
+
+
+def tag_choices(group, show_ng, q=""):
+    q = norm(q)
+    groups = load_groups()
+    if q and not group:
+        tags = []
+        for ts in groups.values():
+            for t in ts:
+                if hit(t, q) and t not in tags:
+                    tags.append(t)
+    else:
+        tags = [t for t in groups.get(group, []) if not q or hit(t, q)]
     ng = load_ng()
     if show_ng:
         return [t for t in tags if t in ng]
     return [t for t in tags if t not in ng]
+
+
+def categories(q=""):
+    q = norm(q)
+    cats = []
+    for key, ts in load_groups().items():
+        cat = key.split(" / ", 1)[0]
+        if cat not in cats and (not q or any(hit(t, q) for t in ts)):
+            cats.append(cat)
+    return cats
+
+
+def group_choices(cat, q=""):
+    q = norm(q)
+    result = []
+    for key, ts in load_groups().items():
+        parts = key.split(" / ", 1)
+        if parts[0] == cat and (not q or any(hit(t, q) for t in ts)):
+            result.append((parts[1] if len(parts) > 1 else parts[0], key))
+    return result
 
 
 class TagGroupPicker(scripts.Script):
@@ -178,42 +216,53 @@ class TagGroupPicker(scripts.Script):
     def ui(self, is_img2img):
         prompt = prompt_boxes.get("img2img_prompt" if is_img2img else "txt2img_prompt")
 
-        with gr.Accordion("Tag Group", open=False):
+        tab = "img2img" if is_img2img else "txt2img"
+        with gr.Group(elem_id=f"tgp_modal_{tab}", elem_classes=["tgp-modal"]):
             with gr.Row():
                 fetch_btn = gr.Button("Danbooruから取得")
                 keep_ng = gr.Checkbox(label="NGを維持", value=True)
                 status = gr.Textbox(show_label=False, interactive=False)
-            with gr.Row():
-                group = gr.Dropdown(label="Group", choices=list(load_groups().keys()))
-                show_ng = gr.Checkbox(label="NGだけ表示", value=False)
-            tags = gr.CheckboxGroup(label="Tags", choices=[])
+            search = gr.Textbox(show_label=False, placeholder="タグを検索")
+            with gr.Row(equal_height=False):
+                cat = gr.Radio(label="Category", choices=categories(), elem_classes=["tgp-list"])
+                group = gr.Radio(label="Group", choices=[], elem_classes=["tgp-list"])
+                with gr.Column(elem_classes=["tgp-tags"]):
+                    show_ng = gr.Checkbox(label="NGだけ表示", value=False)
+                    tags = gr.CheckboxGroup(label="Tags", choices=[])
             with gr.Row():
                 mode = gr.Radio(label="入れ方", choices=["カンマ区切り", "{a|b|c}"], value="カンマ区切り")
                 insert_btn = gr.Button("Promptに入れる", variant="primary")
                 ng_btn = gr.Button("選択をNG / NG解除")
 
-        def refresh(g, s):
-            return gr.update(choices=tag_choices(g, s), value=[])
+        def refresh(g, s, q):
+            return gr.update(choices=tag_choices(g, s, q), value=[])
 
-        group.change(refresh, [group, show_ng], [tags])
-        show_ng.change(refresh, [group, show_ng], [tags])
+        def do_search(q, s):
+            return (gr.update(choices=categories(q), value=None),
+                    gr.update(choices=[], value=None),
+                    gr.update(choices=tag_choices(None, s, q), value=[]))
+
+        search.change(do_search, [search, show_ng], [cat, group, tags])
+        cat.change(lambda c, q: gr.update(choices=group_choices(c, q), value=None), [cat, search], [group])
+        group.change(refresh, [group, show_ng, search], [tags])
+        show_ng.change(refresh, [group, show_ng, search], [tags])
 
         def do_fetch(k, progress=gr.Progress()):
             msg = fetch_all(k, progress)
-            return msg, gr.update(choices=list(load_groups().keys()), value=None)
+            return msg, gr.update(choices=categories(), value=None), ""
 
-        fetch_btn.click(do_fetch, [keep_ng], [status, group])
+        fetch_btn.click(do_fetch, [keep_ng], [status, cat, search])
 
-        def toggle_ng(selected, g, s):
+        def toggle_ng(selected, g, s, q):
             ng = load_ng()
             if s:
                 ng -= set(selected)
             else:
                 ng |= set(selected)
             save_ng(ng)
-            return gr.update(choices=tag_choices(g, s), value=[])
+            return gr.update(choices=tag_choices(g, s, q), value=[])
 
-        ng_btn.click(toggle_ng, [tags, group, show_ng], [tags])
+        ng_btn.click(toggle_ng, [tags, group, show_ng, search], [tags])
 
         if prompt is not None:
             def insert(selected, m, text):
