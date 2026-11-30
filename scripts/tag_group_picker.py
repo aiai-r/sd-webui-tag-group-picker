@@ -1,0 +1,230 @@
+import json
+import os
+import re
+import time
+
+import gradio as gr
+import requests
+
+from modules import scripts, script_callbacks
+
+EXT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_DIR = os.path.join(EXT_DIR, "data")
+GROUPS_FILE = os.path.join(DATA_DIR, "groups.json")
+NG_FILE = os.path.join(DATA_DIR, "ng.txt")
+
+BASE_URL = "https://danbooru.donmai.us"
+HEADERS = {"User-Agent": "sd-webui-tag-group-picker/1.0"}
+LINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+HEADING_RE = re.compile(r"^h([1-6])(?:#[^.]*)?\.\s+(.*)$", flags=re.IGNORECASE)
+
+prompt_boxes = {}
+
+
+# ---------- data ----------
+
+def load_groups():
+    if not os.path.exists(GROUPS_FILE):
+        return {}
+    with open(GROUPS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_ng():
+    if not os.path.exists(NG_FILE):
+        return set()
+    with open(NG_FILE, "r", encoding="utf-8") as f:
+        return {line.strip() for line in f if line.strip()}
+
+
+def save_ng(ng):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(NG_FILE, "w", encoding="utf-8") as f:
+        for tag in sorted(ng):
+            f.write(tag + "\n")
+
+
+# ---------- fetch from danbooru ----------
+
+def get_wiki(title):
+    r = requests.get(f"{BASE_URL}/wiki_pages.json", headers=HEADERS,
+                     params={"search[title]": title, "limit": 1}, timeout=30)
+    r.raise_for_status()
+    data = r.json()
+    return data[0] if data else None
+
+
+def link_target(link):
+    return link.split("|", 1)[0].strip()
+
+
+def is_skip(text):
+    t = text.lower()
+    return ("tag group:" in t or "tag_group:" in t or t.startswith("list of")
+            or re.fullmatch(r"post\s*#\d+", t) is not None)
+
+
+def extract_tags(lines):
+    has_list = any(line.lstrip().startswith("*") for line in lines)
+    tags = []
+    for line in lines:
+        if has_list and not line.lstrip().startswith("*"):
+            continue
+        for m in LINK_RE.finditer(line):
+            target = link_target(m.group(1))
+            if not target or is_skip(target):
+                continue
+            tag = target.replace("_", " ").lower()
+            tag = tag.replace("(", r"\(").replace(")", r"\)")
+            if tag not in tags:
+                tags.append(tag)
+    return tags
+
+
+def split_sections(lines):
+    heads = []
+    for i, line in enumerate(lines):
+        m = HEADING_RE.match(line.strip())
+        if m and 4 <= int(m.group(1)) <= 6:
+            heads.append((i, int(m.group(1)), m.group(2).strip()))
+    sections = []
+    for idx, (start, level, title) in enumerate(heads):
+        end = len(lines)
+        has_child = False
+        for j in range(idx + 1, len(heads)):
+            if heads[j][1] <= level:
+                end = heads[j][0]
+                break
+            has_child = True
+        if has_child:
+            continue
+        path = [title]
+        lv = level
+        for j in range(idx - 1, -1, -1):
+            if heads[j][1] < lv:
+                path.insert(0, heads[j][2])
+                lv = heads[j][1]
+        sections.append((path, lines[start + 1:end]))
+    return sections
+
+
+def fetch_all(keep_ng, progress=gr.Progress()):
+    top = get_wiki("tag_groups")
+    if not top:
+        return "tag_groups page not found"
+    slugs = []
+    for m in LINK_RE.finditer(top.get("body", "")):
+        target = link_target(m.group(1))
+        if target.lower().replace("_", " ").startswith("tag group:"):
+            slug = target.split(":", 1)[1].strip()
+            if slug and slug not in slugs:
+                slugs.append(slug)
+
+    groups = {}
+    for slug in progress.tqdm(slugs, desc="Fetching"):
+        page = get_wiki(f"tag group:{slug}")
+        time.sleep(0.2)
+        if not page:
+            continue
+        lines = (page.get("body") or "").splitlines()
+        name = slug.replace("_", " ")
+        sections = split_sections(lines)
+        if sections:
+            for path, sec_lines in sections:
+                if path[-1].lower() == "see also":
+                    continue
+                tags = extract_tags(sec_lines)
+                if tags:
+                    groups[name + " / " + " - ".join(path)] = tags
+        else:
+            tags = extract_tags(lines)
+            if tags:
+                groups[name] = tags
+
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(GROUPS_FILE, "w", encoding="utf-8") as f:
+        json.dump(groups, f, ensure_ascii=False, indent=1)
+    if not keep_ng:
+        save_ng(set())
+    return f"Fetched {len(groups)} groups from {len(slugs)} pages"
+
+
+# ---------- ui ----------
+
+def capture_prompt(component, **kwargs):
+    elem_id = kwargs.get("elem_id")
+    if elem_id in ("txt2img_prompt", "img2img_prompt"):
+        prompt_boxes[elem_id] = component
+
+
+script_callbacks.on_after_component(capture_prompt)
+
+
+def tag_choices(group, show_ng):
+    tags = load_groups().get(group, [])
+    ng = load_ng()
+    if show_ng:
+        return [t for t in tags if t in ng]
+    return [t for t in tags if t not in ng]
+
+
+class TagGroupPicker(scripts.Script):
+    def title(self):
+        return "Tag Group Picker"
+
+    def show(self, is_img2img):
+        return scripts.AlwaysVisible
+
+    def ui(self, is_img2img):
+        prompt = prompt_boxes.get("img2img_prompt" if is_img2img else "txt2img_prompt")
+
+        with gr.Accordion("Tag Group", open=False):
+            with gr.Row():
+                fetch_btn = gr.Button("Danbooruから取得")
+                keep_ng = gr.Checkbox(label="NGを維持", value=True)
+                status = gr.Textbox(show_label=False, interactive=False)
+            with gr.Row():
+                group = gr.Dropdown(label="Group", choices=list(load_groups().keys()))
+                show_ng = gr.Checkbox(label="NGだけ表示", value=False)
+            tags = gr.CheckboxGroup(label="Tags", choices=[])
+            with gr.Row():
+                mode = gr.Radio(label="入れ方", choices=["カンマ区切り", "{a|b|c}"], value="カンマ区切り")
+                insert_btn = gr.Button("Promptに入れる", variant="primary")
+                ng_btn = gr.Button("選択をNG / NG解除")
+
+        def refresh(g, s):
+            return gr.update(choices=tag_choices(g, s), value=[])
+
+        group.change(refresh, [group, show_ng], [tags])
+        show_ng.change(refresh, [group, show_ng], [tags])
+
+        def do_fetch(k, progress=gr.Progress()):
+            msg = fetch_all(k, progress)
+            return msg, gr.update(choices=list(load_groups().keys()), value=None)
+
+        fetch_btn.click(do_fetch, [keep_ng], [status, group])
+
+        def toggle_ng(selected, g, s):
+            ng = load_ng()
+            if s:
+                ng -= set(selected)
+            else:
+                ng |= set(selected)
+            save_ng(ng)
+            return gr.update(choices=tag_choices(g, s), value=[])
+
+        ng_btn.click(toggle_ng, [tags, group, show_ng], [tags])
+
+        if prompt is not None:
+            def insert(selected, m, text):
+                if not selected:
+                    return text
+                add = ", ".join(selected) if m == "カンマ区切り" else "{" + "|".join(selected) + "}"
+                text = text.rstrip()
+                if text and not text.endswith(","):
+                    text += ","
+                return (text + " " + add).strip()
+
+            insert_btn.click(insert, [tags, mode, prompt], [prompt])
+
+        return []
