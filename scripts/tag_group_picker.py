@@ -1,4 +1,3 @@
-import csv
 import json
 import os
 import re
@@ -15,7 +14,6 @@ GROUPS_FILE = os.path.join(DATA_DIR, "groups.json")
 NG_FILE = os.path.join(DATA_DIR, "ng.txt")
 ALIAS_FILE = os.path.join(DATA_DIR, "aliases.json")
 NAMES_FILE = os.path.join(DATA_DIR, "names_ja.json")
-DEFAULT_CSV = r"C:\StabilityMatrix-win-x64\Data\Packages\ComfyUI\custom_nodes\comfyui-autocomplete-plus\data\danbooru_tags.csv"
 
 BASE_URL = "https://danbooru.donmai.us"
 HEADERS = {"User-Agent": "sd-webui-tag-group-picker/1.0"}
@@ -55,26 +53,6 @@ def name_label(text, a):
         if ja:
             return f"{text}\n({ja})"
     return text
-
-
-def import_aliases(csv_path):
-    if not os.path.exists(csv_path):
-        return f"CSV not found: {csv_path}"
-    wanted = {t for ts in load_groups().values() for t in ts}
-    aliases = load_aliases()
-    added = 0
-    with open(csv_path, "r", encoding="utf-8") as f:
-        for row in csv.reader(f):
-            if len(row) < 4 or not row[3].strip():
-                continue
-            tag = row[0].replace("_", " ").replace("(", r"\(").replace(")", r"\)")
-            if tag in wanted and tag not in aliases:
-                aliases[tag] = [a.strip() for a in row[3].split(",") if a.strip()]
-                added += 1
-    os.makedirs(DATA_DIR, exist_ok=True)
-    with open(ALIAS_FILE, "w", encoding="utf-8") as f:
-        json.dump(aliases, f, ensure_ascii=False, indent=1)
-    return f"Added aliases for {added} tags (total {len(aliases)})"
 
 
 def save_ng(ng):
@@ -149,7 +127,7 @@ def split_sections(lines):
     return sections
 
 
-def fetch_all(keep_ng, progress=gr.Progress()):
+def fetch_all(keep_ng, with_aliases, progress=gr.Progress()):
     top = get_wiki("tag_groups")
     if not top:
         return "tag_groups page not found"
@@ -187,7 +165,39 @@ def fetch_all(keep_ng, progress=gr.Progress()):
         json.dump(groups, f, ensure_ascii=False, indent=1)
     if not keep_ng:
         save_ng(set())
-    return f"Fetched {len(groups)} groups from {len(slugs)} pages"
+    msg = f"Fetched {len(groups)} groups from {len(slugs)} pages"
+    if with_aliases:
+        msg += " / " + fetch_aliases(groups, progress)
+    return msg
+
+
+KANA_RE = re.compile(r"[぀-ヿ]")
+
+
+def fetch_aliases(groups, progress):
+    tags = []
+    for ts in groups.values():
+        for t in ts:
+            if t not in tags:
+                tags.append(t)
+    titles = {t.replace(r"\(", "(").replace(r"\)", ")").replace(" ", "_"): t for t in tags}
+    names = list(titles)
+    aliases = {}
+    for i in progress.tqdm(range(0, len(names), 200), desc="Fetching aliases"):
+        r = requests.get(f"{BASE_URL}/wiki_pages.json", headers=HEADERS, timeout=60,
+                         params={"search[title_comma]": ",".join(names[i:i + 200]),
+                                 "only": "title,other_names", "limit": 1000})
+        r.raise_for_status()
+        time.sleep(0.2)
+        for page in r.json():
+            tag = titles.get(page.get("title"))
+            others = [o.replace("_", " ") for o in page.get("other_names") or []]
+            if tag and others:
+                aliases[tag] = sorted(others, key=lambda o: not KANA_RE.search(o))
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(ALIAS_FILE, "w", encoding="utf-8") as f:
+        json.dump(aliases, f, ensure_ascii=False, indent=1)
+    return f"aliases for {len(aliases)} tags"
 
 
 # ---------- ui ----------
@@ -271,10 +281,8 @@ class TagGroupPicker(scripts.Script):
             with gr.Row():
                 fetch_btn = gr.Button("Danbooruから取得")
                 keep_ng = gr.Checkbox(label="NGを維持", value=True)
+                with_aliases = gr.Checkbox(label="別名も取得", value=True)
                 status = gr.Textbox(show_label=False, interactive=False)
-            with gr.Row():
-                csv_path = gr.Textbox(label="別名CSV", value=DEFAULT_CSV)
-                alias_btn = gr.Button("CSVから別名を取り込み")
             search = gr.Textbox(show_label=False, placeholder="タグを検索")
             with gr.Row(equal_height=False):
                 cat = gr.Radio(label="Category", choices=categories(), elem_classes=["tgp-list"])
@@ -310,12 +318,11 @@ class TagGroupPicker(scripts.Script):
 
         use_alias.change(toggle_alias, [search, cat, group, show_ng, use_alias], [cat, group, tags])
 
-        def do_fetch(k, progress=gr.Progress()):
-            msg = fetch_all(k, progress)
+        def do_fetch(k, w, progress=gr.Progress()):
+            msg = fetch_all(k, w, progress)
             return msg, gr.update(choices=categories(), value=None), ""
 
-        fetch_btn.click(do_fetch, [keep_ng], [status, cat, search])
-        alias_btn.click(import_aliases, [csv_path], [status])
+        fetch_btn.click(do_fetch, [keep_ng, with_aliases], [status, cat, search])
 
         def toggle_ng(selected, g, s, q, a):
             ng = load_ng()
